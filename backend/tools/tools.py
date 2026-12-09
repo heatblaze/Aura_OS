@@ -753,13 +753,18 @@ class GenerateImageTool(BaseTool):
         if not safe_title:
             safe_title = "generated_design"
         
-        saved_record = desktop_manager.save_file(
-            file_name=f"{safe_title}.png",
-            content_bytes=image_bytes or b"",
-            category="images",
-            source_tool="generate_image",
-            metadata={"prompt": raw_prompt, "model": used_model}
-        )
+        try:
+            saved_record = desktop_manager.save_file(
+                file_name=f"{safe_title}.png",
+                content_bytes=image_bytes or b"",
+                category="images",
+                source_tool="generate_image",
+                metadata={"prompt": raw_prompt, "model": used_model},
+                user_id=params.get("user_id", "default_user"),
+                role=params.get("role", "guest"),
+            )
+        except ValueError as quota_err:
+            return ToolResult(success=False, error=str(quota_err))
 
         b64_str = base64.b64encode(image_bytes or b"").decode("utf-8")
         data_uri = f"data:image/png;base64,{b64_str}"

@@ -176,26 +176,32 @@ class LLMClient:
                             health.mark_failure(cooldown_seconds=15.0)
                             break
 
-        # ── 2. NVIDIA NIM Cloud Fallback Engine ────────────────────────────────
+        # ── 2. NVIDIA NIM Cloud Fallback Engine (Nemotron 3 / 3.5) ──────────────
         if settings.NVIDIA_API_KEY:
-            nvidia_health = self._get_health("nvidia")
-            if nvidia_health.is_available:
-                logger.info("Routing prompt to NVIDIA NIM Cloud Fallback", agent=agent_name)
-                nvidia_url = "https://integrate.api.nvidia.com/v1/chat/completions"
-                nvidia_model = "meta/llama-3.3-70b-instruct"
+            nvidia_url = "https://integrate.api.nvidia.com/v1/chat/completions"
+            nvidia_models = [
+                "nvidia/nemotron-3.5-bolt-e4b",
+                "nvidia/nemotron-3-ultra-550b-a55b",
+            ]
+            headers = {
+                "Authorization": f"Bearer {settings.NVIDIA_API_KEY}",
+                "Content-Type": "application/json"
+            }
 
-                headers = {
-                    "Authorization": f"Bearer {settings.NVIDIA_API_KEY}",
-                    "Content-Type": "application/json"
-                }
+            nvidia_messages = copy.deepcopy(messages)
+            if json_mode:
+                if nvidia_messages and nvidia_messages[0].get("role") == "system":
+                    nvidia_messages[0]["content"] += "\nRespond ONLY with valid raw JSON."
+                else:
+                    nvidia_messages.insert(0, {"role": "system", "content": "Respond ONLY with valid raw JSON."})
 
-                nvidia_messages = copy.deepcopy(messages)
-                if json_mode:
-                    if nvidia_messages and nvidia_messages[0].get("role") == "system":
-                        nvidia_messages[0]["content"] += "\nRespond ONLY with valid raw JSON."
-                    else:
-                        nvidia_messages.insert(0, {"role": "system", "content": "Respond ONLY with valid raw JSON."})
+            for nvidia_model in nvidia_models:
+                nvidia_health = self._get_health(f"nvidia:{nvidia_model}")
+                if not nvidia_health.is_available:
+                    logger.debug("NVIDIA NIM model in cooldown, skipping", model=nvidia_model)
+                    continue
 
+                logger.info("Routing prompt to NVIDIA NIM Cloud Fallback", agent=agent_name, model=nvidia_model)
                 payload: Dict[str, Any] = {
                     "model": nvidia_model,
                     "messages": nvidia_messages,
@@ -206,22 +212,24 @@ class LLMClient:
 
                 try:
                     async with httpx.AsyncClient() as client:
-                        response = await client.post(nvidia_url, json=payload, headers=headers, timeout=12.0)
+                        response = await client.post(nvidia_url, json=payload, headers=headers, timeout=15.0)
                         if response.status_code == 200:
-                            nvidia_health.mark_success()
                             data = response.json()
-                            content = data["choices"][0]["message"]["content"]
-                            if session_id and agent_name:
-                                await emit(session_id, "agent_response", agent=agent_name.lower(), content=content[:500])
-                            return content
+                            msg_obj = data["choices"][0]["message"]
+                            content = (msg_obj.get("content") or "").strip()
+                            if content:
+                                nvidia_health.mark_success()
+                                if session_id and agent_name:
+                                    await emit(session_id, "agent_response", agent=agent_name.lower(), content=content[:500])
+                                return content
+                            logger.warning("NVIDIA NIM returned empty content, trying next model", model=nvidia_model)
+                            nvidia_health.mark_failure(cooldown_seconds=15.0)
                         else:
-                            logger.warning("NVIDIA NIM returned non-200 status", status=response.status_code)
+                            logger.warning("NVIDIA NIM returned non-200 status", status=response.status_code, model=nvidia_model)
                             nvidia_health.mark_failure(cooldown_seconds=30.0)
                 except Exception as e:
-                    logger.warning("NVIDIA NIM Cloud failed", error=str(e))
+                    logger.warning("NVIDIA NIM Cloud failed", error=str(e), model=nvidia_model)
                     nvidia_health.mark_failure(cooldown_seconds=30.0)
-            else:
-                logger.debug("NVIDIA NIM currently in cooldown, skipping")
 
         # ── 3. Local Ollama Fallback Engine ────────────────────────────────────
         ollama_health = self._get_health("ollama")

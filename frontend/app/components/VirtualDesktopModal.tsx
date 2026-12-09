@@ -35,11 +35,21 @@ export default function VirtualDesktopModal({ isOpen, onClose }: VirtualDesktopM
   const [selectedFile, setSelectedFile] = useState<DesktopFile | null>(null);
   const [isMaximized, setIsMaximized] = useState(false);
   const [resolvedApiBase, setResolvedApiBase] = useState<string>(API_BASE);
+  const [storageStats, setStorageStats] = useState<{ used_bytes: number; quota_bytes: number; backend: string } | null>(null);
+
+  const getUserId = () => {
+    if (typeof window !== "undefined") {
+      return localStorage.getItem("aura_user_id") || "default_user";
+    }
+    return "default_user";
+  };
 
   const fetchFiles = async () => {
     setLoading(true);
     try {
+      const uid = getUserId();
       const params = new URLSearchParams();
+      params.append("user_id", uid);
       if (selectedCategory !== "all") params.append("category", selectedCategory);
       if (searchQuery) params.append("search", searchQuery);
 
@@ -56,6 +66,7 @@ export default function VirtualDesktopModal({ isOpen, onClose }: VirtualDesktopM
       if (res && res.ok) {
         const data = await res.json();
         setFiles(data.files || []);
+        if (data.storage) setStorageStats(data.storage);
       }
     } catch (err) {
       console.error("Failed to fetch Virtual Desktop files:", err);
@@ -75,10 +86,11 @@ export default function VirtualDesktopModal({ isOpen, onClose }: VirtualDesktopM
     if (!confirm("Are you sure you want to delete this file from Virtual Desktop?")) return;
 
     try {
-      let res = await fetch(`${API_BASE}/api/desktop/file/${id}`, { method: "DELETE" }).catch(() => null);
+      const uid = encodeURIComponent(getUserId());
+      let res = await fetch(`${API_BASE}/api/desktop/file/${id}?user_id=${uid}`, { method: "DELETE" }).catch(() => null);
       if (!res || !res.ok) {
         const fallbackBase = API_BASE.includes(":10000") ? API_BASE.replace(":10000", ":8000") : "http://localhost:8000";
-        res = await fetch(`${fallbackBase}/api/desktop/file/${id}`, { method: "DELETE" }).catch(() => null);
+        res = await fetch(`${fallbackBase}/api/desktop/file/${id}?user_id=${uid}`, { method: "DELETE" }).catch(() => null);
       }
       if (res && res.ok) {
         setFiles(prev => prev.filter(f => f.id !== id));
@@ -301,7 +313,7 @@ export default function VirtualDesktopModal({ isOpen, onClose }: VirtualDesktopM
                   <div style={{ marginBottom: "8px", height: "40px", display: "flex", alignItems: "center", justifyContent: "center" }}>
                     {file.category === "images" ? (
                       <img
-                        src={`${resolvedApiBase}/api/desktop/file/${file.id}`}
+                        src={`${resolvedApiBase}/api/desktop/file/${file.id}?user_id=${encodeURIComponent(getUserId())}`}
                         alt={file.name}
                         style={{ width: "42px", height: "42px", objectFit: "cover", borderRadius: "4px", border: "1px solid #334155" }}
                         onError={(e) => {
@@ -366,12 +378,19 @@ export default function VirtualDesktopModal({ isOpen, onClose }: VirtualDesktopM
             fontSize: "11px",
             color: "#64748b"
           }}>
-            <span>{files.length} Item{files.length !== 1 ? "s" : ""} on Virtual Desktop</span>
+            <span>
+              {files.length} Item{files.length !== 1 ? "s" : ""} on Virtual Desktop
+              {storageStats && (
+                <span style={{ marginLeft: "10px", color: "#475569" }}>
+                  • {formatSize(storageStats.used_bytes)} / {formatSize(storageStats.quota_bytes)} ({storageStats.backend.toUpperCase()})
+                </span>
+              )}
+            </span>
             {selectedFile && (
               <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
                 <span>Selected: <strong style={{ color: "#94a3b8" }}>{selectedFile.name}</strong></span>
                 <a
-                  href={`${resolvedApiBase}/api/desktop/file/${selectedFile.id}`}
+                  href={`${resolvedApiBase}/api/desktop/file/${selectedFile.id}?user_id=${encodeURIComponent(getUserId())}`}
                   target="_blank"
                   download={selectedFile.name}
                   style={{ color: "#38bdf8", textDecoration: "none", display: "flex", alignItems: "center", gap: "4px" }}

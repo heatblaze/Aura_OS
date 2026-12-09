@@ -17,7 +17,7 @@ from typing import Optional
 import structlog
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, FileResponse
+from fastapi.responses import StreamingResponse, FileResponse, Response
 from pydantic import BaseModel
 import httpx
 import edge_tts
@@ -877,33 +877,37 @@ from backend.storage.virtual_desktop import desktop_manager
 
 
 @app.get("/api/desktop/files")
-async def get_desktop_files(category: Optional[str] = Query(None), search: Optional[str] = Query(None)):
-    """Fetch user's Virtual Desktop files and metadata."""
-    files = desktop_manager.list_files(category=category, search=search)
-    return {"success": True, "count": len(files), "files": files}
+async def get_desktop_files(
+    category: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    user_id: str = Query("default_user"),
+    role: str = Query("guest"),
+):
+    """Fetch user's isolated Virtual Desktop files, metadata, and storage quota stats."""
+    files = desktop_manager.list_files(category=category, search=search, user_id=user_id)
+    storage = desktop_manager.get_storage_stats(user_id=user_id, role=role)
+    return {"success": True, "count": len(files), "files": files, "storage": storage}
 
 @app.get("/api/desktop/file/{file_id}")
-async def serve_desktop_file(file_id: str):
-    """Stream or download a Virtual Desktop file by ID."""
-    record = desktop_manager.get_file_record(file_id)
-    if not record or not record.get("path"):
+async def serve_desktop_file(file_id: str, user_id: str = Query("default_user")):
+    """Stream or download a Virtual Desktop file by ID (from R2 or local fallback)."""
+    result = desktop_manager.get_file_bytes(file_id, user_id=user_id)
+    if not result:
         raise HTTPException(status_code=404, detail="Desktop file not found")
-    
-    path = record.get("path")
-    import os
-    if not os.path.exists(path):
-        raise HTTPException(status_code=404, detail="File missing on disk")
 
-    return FileResponse(
-        path=path,
-        filename=record.get("name"),
-        media_type="application/octet-stream" if record.get("category") != "images" else "image/png"
+    file_bytes, record = result
+    media_type = "image/png" if record.get("category") == "images" else "application/octet-stream"
+    file_name = record.get("name") or f"{file_id}.bin"
+    return Response(
+        content=file_bytes,
+        media_type=media_type,
+        headers={"Content-Disposition": f'inline; filename="{file_name}"'},
     )
 
 @app.delete("/api/desktop/file/{file_id}")
-async def delete_desktop_file(file_id: str):
-    """Delete a file from Virtual Desktop."""
-    deleted = desktop_manager.delete_file(file_id)
+async def delete_desktop_file(file_id: str, user_id: str = Query("default_user")):
+    """Delete a file from user's Virtual Desktop."""
+    deleted = desktop_manager.delete_file(file_id, user_id=user_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Desktop file not found or already deleted")
     return {"success": True, "message": "File removed from Virtual Desktop"}

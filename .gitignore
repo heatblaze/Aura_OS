@@ -56,3 +56,7 @@ docker-compose.override.yml
 
 # AI Brain / memory files (local runtime data)
 backend/brain/
+
+# Virtual Desktop & local task runtime data
+backend/storage/virtual_desktop/
+backend/storage/*.db

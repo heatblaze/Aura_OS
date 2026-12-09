@@ -64,6 +64,13 @@ class Settings(BaseSettings):
     # Hugging Face API Key
     HUGGINGFACE_API_KEY: Optional[str] = None
 
+    # Cloudflare R2 Object Storage (Virtual Desktop)
+    R2_BUCKET_NAME: Optional[str] = None
+    R2_ENDPOINT_URL: Optional[str] = None
+    R2_ACCESS_KEY_ID: Optional[str] = None
+    R2_SECRET_ACCESS_KEY: Optional[str] = None
+    R2_PUBLIC_BASE_URL: Optional[str] = None
+
     # Security
     SECRET_KEY: str = "change-me-in-production-please"
     CORS_ORIGINS: list[str] = [

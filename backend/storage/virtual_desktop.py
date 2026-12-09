@@ -1,49 +1,146 @@
 import os
+import re
 import json
 import uuid
-import shutil
+import mimetypes
 from datetime import datetime
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional, Any, Tuple
+
+import structlog
+from backend.config.settings import settings
+
+logger = structlog.get_logger(__name__)
 
 BASE_STORAGE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "storage", "virtual_desktop")
-
 CATEGORIES = ["images", "documents", "code", "exports"]
+
+# Per-user storage quotas (bytes)
+QUOTA_BY_ROLE = {
+    "guest": 500 * 1024 * 1024,          # 500 MB
+    "user": 2 * 1024 * 1024 * 1024,      # 2 GB
+    "google": 2 * 1024 * 1024 * 1024,    # 2 GB
+    "owner": 10 * 1024 * 1024 * 1024,    # 10 GB
+    "admin": 10 * 1024 * 1024 * 1024,    # 10 GB
+}
+
 
 class VirtualDesktopManager:
     """
-    Manages user's persistent Virtual Desktop files and metadata.
-    Avoids transient caches by organizing generated visual assets, code outputs,
-    and documents into permanent storage accessible via the OS Desktop modal UI.
+    Manages user-isolated Virtual Desktop files and metadata.
+    Uses Cloudflare R2 (S3-compatible) when configured, with automatic
+    local disk fallback (storing relative paths only) for offline dev.
     """
 
     def __init__(self, storage_dir: str = BASE_STORAGE_DIR):
         self.storage_dir = storage_dir
-        self.index_file = os.path.join(self.storage_dir, "desktop_index.json")
-        self._ensure_directories()
+        self._s3_client = None
+        self._ensure_local_base()
 
-    def _ensure_directories(self):
+    def _ensure_local_base(self):
         os.makedirs(self.storage_dir, exist_ok=True)
+
+    @staticmethod
+    def sanitize_user_id(user_id: Optional[str]) -> str:
+        uid = (user_id or "default_user").strip()
+        uid = re.sub(r"[^a-zA-Z0-9._@-]", "_", uid)
+        uid = uid.strip(".") or "default_user"
+        return uid[:64]
+
+    @staticmethod
+    def get_quota_bytes(role: Optional[str] = None) -> int:
+        return QUOTA_BY_ROLE.get((role or "guest").lower(), QUOTA_BY_ROLE["guest"])
+
+    @property
+    def is_r2_configured(self) -> bool:
+        return bool(
+            settings.R2_BUCKET_NAME
+            and settings.R2_ENDPOINT_URL
+            and settings.R2_ACCESS_KEY_ID
+            and settings.R2_SECRET_ACCESS_KEY
+        )
+
+    def _get_s3(self):
+        if not self.is_r2_configured:
+            return None
+        if self._s3_client is None:
+            import boto3
+            from botocore.config import Config
+            self._s3_client = boto3.client(
+                "s3",
+                endpoint_url=settings.R2_ENDPOINT_URL,
+                aws_access_key_id=settings.R2_ACCESS_KEY_ID,
+                aws_secret_access_key=settings.R2_SECRET_ACCESS_KEY,
+                region_name="auto",
+                config=Config(signature_version="s3v4"),
+            )
+        return self._s3_client
+
+    def _user_local_dir(self, user_id: str) -> str:
+        uid = self.sanitize_user_id(user_id)
+        udir = os.path.join(self.storage_dir, "users", uid)
+        os.makedirs(udir, exist_ok=True)
         for cat in CATEGORIES:
-            os.makedirs(os.path.join(self.storage_dir, cat), exist_ok=True)
+            os.makedirs(os.path.join(udir, cat), exist_ok=True)
+        return udir
 
-        if not os.path.exists(self.index_file):
-            self._save_index([])
+    def _r2_index_key(self, user_id: str) -> str:
+        uid = self.sanitize_user_id(user_id)
+        return f"users/{uid}/desktop_index.json"
 
-    def _load_index(self) -> List[Dict[str, Any]]:
-        try:
-            if os.path.exists(self.index_file):
-                with open(self.index_file, "r", encoding="utf-8") as f:
+    def _load_index(self, user_id: str = "default_user") -> List[Dict[str, Any]]:
+        uid = self.sanitize_user_id(user_id)
+        s3 = self._get_s3()
+        if s3:
+            try:
+                resp = s3.get_object(Bucket=settings.R2_BUCKET_NAME, Key=self._r2_index_key(uid))
+                return json.loads(resp["Body"].read().decode("utf-8"))
+            except s3.exceptions.NoSuchKey:
+                return []
+            except Exception as e:
+                err_code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
+                if err_code in ("NoSuchKey", "404"):
+                    return []
+                logger.warning("R2 index load error, checking local fallback", error=str(e), user_id=uid)
+
+        index_file = os.path.join(self._user_local_dir(uid), "desktop_index.json")
+        if os.path.exists(index_file):
+            try:
+                with open(index_file, "r", encoding="utf-8") as f:
                     return json.load(f)
-        except Exception as e:
-            print(f"[VirtualDesktop] Error loading index: {e}")
+            except Exception as e:
+                logger.warning("Local index load error", error=str(e), user_id=uid)
         return []
 
-    def _save_index(self, items: List[Dict[str, Any]]):
-        try:
-            with open(self.index_file, "w", encoding="utf-8") as f:
-                json.dump(items, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            print(f"[VirtualDesktop] Error saving index: {e}")
+    def _save_index(self, items: List[Dict[str, Any]], user_id: str = "default_user"):
+        uid = self.sanitize_user_id(user_id)
+        payload = json.dumps(items, indent=2, ensure_ascii=False).encode("utf-8")
+        s3 = self._get_s3()
+        if s3:
+            try:
+                s3.put_object(
+                    Bucket=settings.R2_BUCKET_NAME,
+                    Key=self._r2_index_key(uid),
+                    Body=payload,
+                    ContentType="application/json",
+                )
+                return
+            except Exception as e:
+                logger.warning("R2 index save failed, saving locally", error=str(e), user_id=uid)
+
+        index_file = os.path.join(self._user_local_dir(uid), "desktop_index.json")
+        with open(index_file, "wb") as f:
+            f.write(payload)
+
+    def get_storage_stats(self, user_id: str = "default_user", role: str = "guest") -> Dict[str, Any]:
+        items = self._load_index(user_id)
+        used = sum(int(item.get("size_bytes", 0)) for item in items)
+        return {
+            "user_id": self.sanitize_user_id(user_id),
+            "used_bytes": used,
+            "quota_bytes": self.get_quota_bytes(role),
+            "file_count": len(items),
+            "backend": "r2" if self.is_r2_configured else "local",
+        }
 
     def save_file(
         self,
@@ -51,48 +148,86 @@ class VirtualDesktopManager:
         content_bytes: bytes,
         category: str = "documents",
         source_tool: str = "AURA_OS",
-        metadata: Optional[Dict[str, Any]] = None
+        metadata: Optional[Dict[str, Any]] = None,
+        user_id: str = "default_user",
+        role: str = "guest",
     ) -> Dict[str, Any]:
-        """Save a file into the virtual desktop directory and update the metadata index."""
+        """Save a file into the user's isolated Virtual Desktop (R2 or local fallback)."""
         if category not in CATEGORIES:
             category = "documents"
 
+        uid = self.sanitize_user_id(user_id)
+        index = self._load_index(uid)
+        used_bytes = sum(int(item.get("size_bytes", 0)) for item in index)
+        quota_bytes = self.get_quota_bytes(role)
+
+        if used_bytes + len(content_bytes) > quota_bytes:
+            raise ValueError(
+                f"Storage quota exceeded ({used_bytes // (1024 * 1024)} MB used of "
+                f"{quota_bytes // (1024 * 1024)} MB limit)."
+            )
+
         file_id = str(uuid.uuid4())[:8]
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        
-        # Clean file name
+
         base, ext = os.path.splitext(file_name)
         if not ext:
             ext = ".png" if category == "images" else ".txt"
 
-        saved_filename = f"{timestamp}_{file_id}_{base}{ext}"
-        cat_dir = os.path.join(self.storage_dir, category)
-        full_path = os.path.join(cat_dir, saved_filename)
+        safe_base = re.sub(r"[^a-zA-Z0-9._-]", "_", base)[:50] or "file"
+        saved_filename = f"{timestamp}_{file_id}_{safe_base}{ext}"
+        rel_path = f"users/{uid}/{category}/{saved_filename}"
+        content_type = mimetypes.guess_type(file_name)[0] or (
+            "image/png" if category == "images" else "application/octet-stream"
+        )
 
-        with open(full_path, "wb") as f:
-            f.write(content_bytes)
+        storage_backend = "local"
+        s3 = self._get_s3()
+        if s3:
+            try:
+                s3.put_object(
+                    Bucket=settings.R2_BUCKET_NAME,
+                    Key=rel_path,
+                    Body=content_bytes,
+                    ContentType=content_type,
+                )
+                storage_backend = "r2"
+                logger.info("Saved file to Cloudflare R2", key=rel_path, size=len(content_bytes), user_id=uid)
+            except Exception as e:
+                logger.warning("R2 upload failed, falling back to local disk", error=str(e), key=rel_path)
+
+        if storage_backend == "local":
+            udir = self._user_local_dir(uid)
+            full_path = os.path.join(udir, category, saved_filename)
+            with open(full_path, "wb") as f:
+                f.write(content_bytes)
 
         file_record = {
             "id": file_id,
+            "user_id": uid,
             "name": file_name,
             "filename": saved_filename,
             "category": category,
-            "path": full_path,
-            "relative_url": f"/api/desktop/file/{file_id}",
+            "r2_key": rel_path,
+            "relative_url": f"/api/desktop/file/{file_id}?user_id={uid}",
             "size_bytes": len(content_bytes),
             "created_at": datetime.now().isoformat(),
             "source_tool": source_tool,
-            "metadata": metadata or {}
+            "storage_backend": storage_backend,
+            "metadata": metadata or {},
         }
 
-        index = self._load_index()
         index.insert(0, file_record)
-        self._save_index(index)
-
+        self._save_index(index, uid)
         return file_record
 
-    def list_files(self, category: Optional[str] = None, search: Optional[str] = None) -> List[Dict[str, Any]]:
-        index = self._load_index()
+    def list_files(
+        self,
+        category: Optional[str] = None,
+        search: Optional[str] = None,
+        user_id: str = "default_user",
+    ) -> List[Dict[str, Any]]:
+        index = self._load_index(user_id)
         filtered = []
         for item in index:
             if category and category != "all" and item.get("category") != category:
@@ -104,33 +239,77 @@ class VirtualDesktopManager:
             filtered.append(item)
         return filtered
 
-    def get_file_record(self, file_id: str) -> Optional[Dict[str, Any]]:
-        index = self._load_index()
+    def get_file_record(self, file_id: str, user_id: str = "default_user") -> Optional[Dict[str, Any]]:
+        index = self._load_index(user_id)
         for item in index:
             if item.get("id") == file_id:
                 return item
         return None
 
-    def delete_file(self, file_id: str) -> bool:
-        index = self._load_index()
+    def get_file_bytes(self, file_id: str, user_id: str = "default_user") -> Optional[Tuple[bytes, Dict[str, Any]]]:
+        record = self.get_file_record(file_id, user_id)
+        if not record:
+            return None
+
+        r2_key = record.get("r2_key")
+        if record.get("storage_backend") == "r2" and r2_key:
+            s3 = self._get_s3()
+            if s3:
+                try:
+                    resp = s3.get_object(Bucket=settings.R2_BUCKET_NAME, Key=r2_key)
+                    return resp["Body"].read(), record
+                except Exception as e:
+                    logger.warning("Failed to fetch file from R2", error=str(e), key=r2_key)
+
+        # Fallback to local disk (relative key first, legacy path second)
+        local_candidates = []
+        if r2_key:
+            local_candidates.append(os.path.join(self.storage_dir, *r2_key.split("/")))
+        if record.get("path"):
+            local_candidates.append(record["path"])
+
+        for cand in local_candidates:
+            if cand and os.path.exists(cand):
+                with open(cand, "rb") as f:
+                    return f.read(), record
+        return None
+
+    def delete_file(self, file_id: str, user_id: str = "default_user") -> bool:
+        uid = self.sanitize_user_id(user_id)
+        index = self._load_index(uid)
         new_index = []
         deleted = False
 
         for item in index:
             if item.get("id") == file_id:
                 deleted = True
-                file_path = item.get("path")
-                if file_path and os.path.exists(file_path):
-                    try:
-                        os.remove(file_path)
-                    except Exception as e:
-                        print(f"[VirtualDesktop] Error removing file {file_path}: {e}")
+                r2_key = item.get("r2_key")
+                if item.get("storage_backend") == "r2" and r2_key:
+                    s3 = self._get_s3()
+                    if s3:
+                        try:
+                            s3.delete_object(Bucket=settings.R2_BUCKET_NAME, Key=r2_key)
+                        except Exception as e:
+                            logger.warning("R2 delete error", error=str(e), key=r2_key)
+                # Also remove local file if present
+                local_candidates = []
+                if r2_key:
+                    local_candidates.append(os.path.join(self.storage_dir, *r2_key.split("/")))
+                if item.get("path"):
+                    local_candidates.append(item["path"])
+                for cand in local_candidates:
+                    if cand and os.path.exists(cand):
+                        try:
+                            os.remove(cand)
+                        except Exception:
+                            pass
             else:
                 new_index.append(item)
 
         if deleted:
-            self._save_index(new_index)
+            self._save_index(new_index, uid)
         return deleted
+
 
 # Singleton instance
 desktop_manager = VirtualDesktopManager()
