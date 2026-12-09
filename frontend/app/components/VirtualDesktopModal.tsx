@@ -36,6 +36,7 @@ export default function VirtualDesktopModal({ isOpen, onClose }: VirtualDesktopM
   const [isMaximized, setIsMaximized] = useState(false);
   const [resolvedApiBase, setResolvedApiBase] = useState<string>(API_BASE);
   const [storageStats, setStorageStats] = useState<{ used_bytes: number; quota_bytes: number; backend: string } | null>(null);
+  const [fetchError, setFetchError] = useState<string | null>(null);
 
   const getUserId = () => {
     if (typeof window !== "undefined") {
@@ -46,6 +47,7 @@ export default function VirtualDesktopModal({ isOpen, onClose }: VirtualDesktopM
 
   const fetchFiles = async () => {
     setLoading(true);
+    setFetchError(null);
     try {
       const uid = getUserId();
       const params = new URLSearchParams();
@@ -67,9 +69,12 @@ export default function VirtualDesktopModal({ isOpen, onClose }: VirtualDesktopM
         const data = await res.json();
         setFiles(data.files || []);
         if (data.storage) setStorageStats(data.storage);
+      } else {
+        setFetchError(res ? `Failed to load files (HTTP ${res.status})` : "Unable to reach Virtual Desktop backend");
       }
     } catch (err) {
       console.error("Failed to fetch Virtual Desktop files:", err);
+      setFetchError("Unable to load Virtual Desktop files");
     } finally {
       setLoading(false);
     }
@@ -93,8 +98,15 @@ export default function VirtualDesktopModal({ isOpen, onClose }: VirtualDesktopM
         res = await fetch(`${fallbackBase}/api/desktop/file/${id}?user_id=${uid}`, { method: "DELETE" }).catch(() => null);
       }
       if (res && res.ok) {
+        const removedFile = files.find(f => f.id === id);
         setFiles(prev => prev.filter(f => f.id !== id));
         if (selectedFile?.id === id) setSelectedFile(null);
+        if (removedFile) {
+          setStorageStats(prev => prev ? {
+            ...prev,
+            used_bytes: Math.max(0, prev.used_bytes - (removedFile.size_bytes || 0)),
+          } : prev);
+        }
       }
     } catch (err) {
       console.error("Failed to delete file:", err);
@@ -276,7 +288,29 @@ export default function VirtualDesktopModal({ isOpen, onClose }: VirtualDesktopM
             gap: "16px",
             alignContent: "start"
           }}>
-            {files.length === 0 ? (
+            {fetchError ? (
+              <div style={{
+                gridColumn: "1 / -1",
+                height: "220px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                color: "#f87171",
+                gap: "8px"
+              }}>
+                <span style={{ fontSize: "14px", fontWeight: 500 }}>{fetchError}</span>
+                <button
+                  onClick={fetchFiles}
+                  style={{
+                    backgroundColor: "#242730", border: "1px solid #334155", color: "#e2e8f0",
+                    padding: "6px 12px", borderRadius: "6px", cursor: "pointer", fontSize: "12px"
+                  }}
+                >
+                  Retry
+                </button>
+              </div>
+            ) : files.length === 0 ? (
               <div style={{
                 gridColumn: "1 / -1",
                 height: "220px",

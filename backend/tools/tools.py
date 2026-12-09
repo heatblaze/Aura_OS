@@ -761,7 +761,6 @@ class GenerateImageTool(BaseTool):
                 source_tool="generate_image",
                 metadata={"prompt": raw_prompt, "model": used_model},
                 user_id=params.get("user_id", "default_user"),
-                role=params.get("role", "guest"),
             )
         except ValueError as quota_err:
             return ToolResult(success=False, error=str(quota_err))

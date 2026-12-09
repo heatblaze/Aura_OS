@@ -212,7 +212,7 @@ class LLMClient:
 
                 try:
                     async with httpx.AsyncClient() as client:
-                        response = await client.post(nvidia_url, json=payload, headers=headers, timeout=15.0)
+                        response = await client.post(nvidia_url, json=payload, headers=headers, timeout=10.0)
                         if response.status_code == 200:
                             data = response.json()
                             msg_obj = data["choices"][0]["message"]

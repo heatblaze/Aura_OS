@@ -47,6 +47,22 @@ class VirtualDesktopManager:
         return uid[:64]
 
     @staticmethod
+    def resolve_user_role(user_id: Optional[str] = None) -> str:
+        """
+        Resolve a user's storage role strictly server-side so callers cannot spoof quotas.
+        Phase 2 auth will plug authenticated user records in here.
+        """
+        uid = VirtualDesktopManager.sanitize_user_id(user_id)
+        owner_ids = {
+            s.strip()
+            for s in os.getenv("AURA_OWNER_USER_IDS", "").split(",")
+            if s.strip()
+        }
+        if owner_ids and uid in owner_ids:
+            return "owner"
+        return "guest"
+
+    @staticmethod
     def get_quota_bytes(role: Optional[str] = None) -> int:
         return QUOTA_BY_ROLE.get((role or "guest").lower(), QUOTA_BY_ROLE["guest"])
 
@@ -109,6 +125,16 @@ class VirtualDesktopManager:
                     return json.load(f)
             except Exception as e:
                 logger.warning("Local index load error", error=str(e), user_id=uid)
+
+        # Fallback for legacy global desktop_index.json on default_user
+        if uid == "default_user":
+            legacy_index = os.path.join(self.storage_dir, "desktop_index.json")
+            if os.path.exists(legacy_index):
+                try:
+                    with open(legacy_index, "r", encoding="utf-8") as f:
+                        return json.load(f)
+                except Exception as e:
+                    logger.warning("Legacy index load error", error=str(e))
         return []
 
     def _save_index(self, items: List[Dict[str, Any]], user_id: str = "default_user"):
@@ -131,13 +157,14 @@ class VirtualDesktopManager:
         with open(index_file, "wb") as f:
             f.write(payload)
 
-    def get_storage_stats(self, user_id: str = "default_user", role: str = "guest") -> Dict[str, Any]:
+    def get_storage_stats(self, user_id: str = "default_user", role: Optional[str] = None) -> Dict[str, Any]:
+        resolved_role = role if role is not None else self.resolve_user_role(user_id)
         items = self._load_index(user_id)
         used = sum(int(item.get("size_bytes", 0)) for item in items)
         return {
             "user_id": self.sanitize_user_id(user_id),
             "used_bytes": used,
-            "quota_bytes": self.get_quota_bytes(role),
+            "quota_bytes": self.get_quota_bytes(resolved_role),
             "file_count": len(items),
             "backend": "r2" if self.is_r2_configured else "local",
         }
@@ -150,16 +177,17 @@ class VirtualDesktopManager:
         source_tool: str = "AURA_OS",
         metadata: Optional[Dict[str, Any]] = None,
         user_id: str = "default_user",
-        role: str = "guest",
+        role: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Save a file into the user's isolated Virtual Desktop (R2 or local fallback)."""
         if category not in CATEGORIES:
             category = "documents"
 
         uid = self.sanitize_user_id(user_id)
+        resolved_role = role if role is not None else self.resolve_user_role(uid)
         index = self._load_index(uid)
         used_bytes = sum(int(item.get("size_bytes", 0)) for item in index)
-        quota_bytes = self.get_quota_bytes(role)
+        quota_bytes = self.get_quota_bytes(resolved_role)
 
         if used_bytes + len(content_bytes) > quota_bytes:
             raise ValueError(
@@ -282,16 +310,20 @@ class VirtualDesktopManager:
 
         for item in index:
             if item.get("id") == file_id:
-                deleted = True
                 r2_key = item.get("r2_key")
                 if item.get("storage_backend") == "r2" and r2_key:
                     s3 = self._get_s3()
-                    if s3:
-                        try:
-                            s3.delete_object(Bucket=settings.R2_BUCKET_NAME, Key=r2_key)
-                        except Exception as e:
-                            logger.warning("R2 delete error", error=str(e), key=r2_key)
-                # Also remove local file if present
+                    if not s3:
+                        logger.warning("R2 client unavailable during delete, keeping index entry", key=r2_key)
+                        return False
+                    try:
+                        s3.delete_object(Bucket=settings.R2_BUCKET_NAME, Key=r2_key)
+                    except Exception as e:
+                        err_code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
+                        if err_code not in ("NoSuchKey", "404"):
+                            logger.warning("R2 delete failed, keeping index entry", error=str(e), key=r2_key)
+                            return False
+                # Remove local file if present
                 local_candidates = []
                 if r2_key:
                     local_candidates.append(os.path.join(self.storage_dir, *r2_key.split("/")))
@@ -301,8 +333,9 @@ class VirtualDesktopManager:
                     if cand and os.path.exists(cand):
                         try:
                             os.remove(cand)
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            logger.warning("Local file delete failed", error=str(e), path=cand)
+                deleted = True
             else:
                 new_index.append(item)
 

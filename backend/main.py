@@ -881,11 +881,10 @@ async def get_desktop_files(
     category: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
     user_id: str = Query("default_user"),
-    role: str = Query("guest"),
 ):
-    """Fetch user's isolated Virtual Desktop files, metadata, and storage quota stats."""
+    """Fetch user's isolated Virtual Desktop files, metadata, and server-resolved storage quota stats."""
     files = desktop_manager.list_files(category=category, search=search, user_id=user_id)
-    storage = desktop_manager.get_storage_stats(user_id=user_id, role=role)
+    storage = desktop_manager.get_storage_stats(user_id=user_id)
     return {"success": True, "count": len(files), "files": files, "storage": storage}
 
 @app.get("/api/desktop/file/{file_id}")
@@ -895,13 +894,15 @@ async def serve_desktop_file(file_id: str, user_id: str = Query("default_user"))
     if not result:
         raise HTTPException(status_code=404, detail="Desktop file not found")
 
+    import re as _re
     file_bytes, record = result
     media_type = "image/png" if record.get("category") == "images" else "application/octet-stream"
-    file_name = record.get("name") or f"{file_id}.bin"
+    raw_name = record.get("name") or f"{file_id}.bin"
+    safe_name = _re.sub(r'[\r\n"\\;/]+', "_", raw_name).strip() or f"{file_id}.bin"
     return Response(
         content=file_bytes,
         media_type=media_type,
-        headers={"Content-Disposition": f'inline; filename="{file_name}"'},
+        headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
     )
 
 @app.delete("/api/desktop/file/{file_id}")
