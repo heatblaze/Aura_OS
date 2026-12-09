@@ -1,5 +1,20 @@
 [
   {
+    "id": "e033f719",
+    "name": "a_night_sky_view.png",
+    "filename": "20261103_193854_e033f719_a_night_sky_view.png",
+    "category": "images",
+    "path": "D:\\daw n\\P.A\\backend\\storage\\virtual_desktop\\images\\20261103_193854_e033f719_a_night_sky_view.png",
+    "relative_url": "/api/desktop/file/e033f719",
+    "size_bytes": 64354,
+    "created_at": "2026-11-03T19:38:54.939684",
+    "source_tool": "generate_image",
+    "metadata": {
+      "prompt": "a night sky view",
+      "model": "Pollinations FLUX Engine"
+    }
+  },
+  {
     "id": "14d6e05f",
     "name": "AURA_OS_logo_emblem.png",
     "filename": "20260925_123439_14d6e05f_AURA_OS_logo_emblem.png",
