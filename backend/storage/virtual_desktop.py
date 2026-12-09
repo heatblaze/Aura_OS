@@ -111,12 +111,11 @@ class VirtualDesktopManager:
                 resp = s3.get_object(Bucket=settings.R2_BUCKET_NAME, Key=self._r2_index_key(uid))
                 return json.loads(resp["Body"].read().decode("utf-8"))
             except s3.exceptions.NoSuchKey:
-                return []
+                pass
             except Exception as e:
                 err_code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
-                if err_code in ("NoSuchKey", "404"):
-                    return []
-                logger.warning("R2 index load error, checking local fallback", error=str(e), user_id=uid)
+                if err_code not in ("NoSuchKey", "404"):
+                    logger.warning("R2 index load error, checking local fallback", error=str(e), user_id=uid)
 
         index_file = os.path.join(self._user_local_dir(uid), "desktop_index.json")
         if os.path.exists(index_file):
